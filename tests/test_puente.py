@@ -261,6 +261,7 @@ class TestPuente(unittest.TestCase):
     def setUp(self):
         self.reloj = Reloj(sf.parse_iso_ms("2027-01-15T08:00:00+00:00") / 1000)
         cfg = sf.Config()
+        cfg.firestore_habilitado = True
         cfg.offline_factor, cfg.offline_min_s, cfg.registro_throttle_s = 3, 15, 30
         self.p = sf.Puente(cfg, FakeDB(), FakeFirestoreModule, reloj=self.reloj)
 
@@ -280,6 +281,23 @@ class TestPuente(unittest.TestCase):
         self.assertIn("recibido_ts", doc)
         self.assertEqual(doc["medicion"]["consumo_w"], 1000.0)
 
+    def test_snapshot_local_funciona_sin_firestore(self):
+        self.recibir(lectura(seq=7), dt=0.3)
+        self.recibir(
+            {"evento": "SIMULADOR_INICIADO", "timestamp": "2027-01-15T08:00:00+00:00"},
+            topic="iot/casas/status", retained=True,
+        )
+
+        snap = self.p.snapshot_local()
+
+        self.assertTrue(snap["ok"])
+        self.assertTrue(snap["puente"]["canal_local"])
+        self.assertEqual(snap["puente"]["dispositivos"]["online"], 1)
+        self.assertEqual(snap["simulador"]["estado"], "online")
+        self.assertEqual(snap["telemetria"][0]["casa_id"], "CASA_01")
+        self.assertEqual(snap["telemetria"][0]["seq"], 7)
+        self.assertNotIn("servidor_ts", snap["telemetria"][0])
+
     def test_registro_con_throttle(self):
         ops1 = self.recibir(lectura(seq=1))
         ops2 = self.recibir(lectura(seq=2), dt=5)
@@ -290,6 +308,19 @@ class TestPuente(unittest.TestCase):
         self.assertEqual(len(reg(ops3)), 1)
         self.assertEqual(reg(ops3)[0][2]["lecturas"], ("increment", 2))
         self.assertEqual(reg(ops3)[0][2]["estado"], "online")
+
+    def test_desglose_viaja_en_telemetria_local_y_remota(self):
+        payload = lectura(casa="CASA_03")
+        payload["medicion"]["electrodomesticos"] = [
+            {"id": "equipo", "nombre": "Equipo de prueba", "potencia_nominal_w": 1000,
+             "encendido": True, "consumo_activo_w": 1000},
+        ]
+        ops = self.recibir(payload)
+        doc = next(op[2] for op in ops if op[1] == "telemetria")
+        registro = next(op[2] for op in ops if op[1] == "dispositivos/CASA_03")
+        self.assertEqual(doc["medicion"], payload["medicion"])
+        self.assertEqual(registro["ultima_medicion"], payload["medicion"])
+        self.assertEqual(self.p.snapshot_local()["telemetria"][0]["medicion"], payload["medicion"])
 
     def test_duplicado_no_se_guarda(self):
         self.recibir(lectura(seq=1))

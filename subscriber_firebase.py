@@ -35,6 +35,8 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 import paho.mqtt.client as mqtt
 
@@ -62,6 +64,7 @@ class Config:
         self.ca_cert = os.getenv("MQTT_CA_CERT", "")
 
         self.firebase_key = os.getenv("FIREBASE_KEY", "firebase-key.json")
+        self.firestore_habilitado = os.getenv("FIRESTORE_HABILITADO", "True").lower() == "true"
 
         self.offline_factor = float(os.getenv("OFFLINE_FACTOR", "3"))
         self.offline_min_s = float(os.getenv("OFFLINE_MIN_S", "15"))
@@ -72,6 +75,12 @@ class Config:
 
         self.cola_max = int(os.getenv("COLA_ESCRITURA_MAX", "5000"))
         self.batch_max = 100  # Firestore permite hasta 500 operaciones por batch
+
+        # Canal local de respaldo para el dashboard. Permite seguir mostrando
+        # datos en vivo cuando Firestore está sin red o agotó su cuota diaria.
+        self.local_api_host = os.getenv("LOCAL_API_HOST", "127.0.0.1")
+        self.local_api_port = int(os.getenv("LOCAL_API_PORT", "8765"))
+        self.local_api_history = int(os.getenv("LOCAL_API_HISTORY", "1000"))
 
         self.log_level = os.getenv("LOG_LEVEL", "INFO")
 
@@ -130,6 +139,42 @@ def crear_cliente_mqtt(client_id):
 def promedio(valores):
     valores = list(valores)
     return round(sum(valores) / len(valores), 1) if valores else None
+
+
+def crear_handler_local(puente):
+    """Crea el handler HTTP que expone el estado en memoria del puente."""
+    class Handler(BaseHTTPRequestHandler):
+        def _headers(self, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_OPTIONS(self):
+            self._headers(204)
+
+        def do_GET(self):
+            ruta = urlparse(self.path).path
+            if ruta == "/health":
+                data = {"ok": True, "servicio": "puente-local"}
+            elif ruta == "/api/estado":
+                data = puente.snapshot_local()
+            else:
+                self._headers(404)
+                self.wfile.write(b'{"ok":false,"error":"ruta no encontrada"}')
+                return
+            cuerpo = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self._headers(200)
+            self.wfile.write(cuerpo)
+
+        def log_message(self, formato, *args):
+            # Evita una línea de log por cada sondeo del dashboard.
+            return
+
+    return Handler
 
 
 # ══════════════════════════════════════════════════════════════
@@ -373,6 +418,31 @@ class EscritorFirestore(threading.Thread):
                 self.escribir_lote(lote)
 
 
+class EscritorNulo:
+    """Implementación sin red para presentaciones o trabajo sin Firestore."""
+    escritos = 0
+    descartados = 0
+    errores = 0
+
+    def start(self):
+        return None
+
+    def agregar(self, coleccion, data):
+        return None
+
+    def guardar(self, ruta, data, merge=True):
+        return None
+
+    def pendientes(self):
+        return 0
+
+    def commit_prom_ms(self):
+        return None
+
+    def detener(self, timeout=10):
+        return None
+
+
 # ══════════════════════════════════════════════════════════════
 # CONTADORES DEL PUENTE
 # ══════════════════════════════════════════════════════════════
@@ -413,7 +483,11 @@ class Puente:
         self.topic_ping = f"iot/sistema/ping/{self.client_id}"
 
         self.monitor = MonitorDispositivos(cfg.offline_factor, cfg.offline_min_s, cfg.intervalo_default_s, reloj)
-        self.escritor = EscritorFirestore(db, cfg.cola_max, cfg.batch_max)
+        self.escritor = (
+            EscritorFirestore(db, cfg.cola_max, cfg.batch_max)
+            if getattr(cfg, "firestore_habilitado", True)
+            else EscritorNulo()
+        )
         self.contadores = Contadores()
 
         self.conectado = threading.Event()
@@ -426,6 +500,13 @@ class Puente:
         self._ping_seq = 0
         self._registro_ultimo = {}             # casa_id → última escritura en dispositivos/
         self._registro_pendientes = {}         # casa_id → lecturas sin contabilizar en el registro
+
+        self._local_lock = threading.Lock()
+        self._local_telemetria = deque(maxlen=max(10, getattr(cfg, "local_api_history", 1000)))
+        self._local_alertas = deque(maxlen=200)
+        self._local_simulador = None
+        self._httpd = None
+        self._http_thread = None
 
         self._client = None
 
@@ -534,6 +615,19 @@ class Puente:
         }
         if info["perdidos"]:
             doc["perdidos_previos"] = info["perdidos"]
+
+        # Copia JSON segura para el canal local. Se conserva antes de intentar
+        # Firestore, de modo que una cuota agotada no interrumpe la vista en vivo.
+        local_doc = {
+            **payload,
+            "id": f"local-{casa_id}-{seq}-{int(recibido_ms)}",
+            "recibido_ts": recibido_iso,
+            "latencia_ms": latencias,
+        }
+        if info["perdidos"]:
+            local_doc["perdidos_previos"] = info["perdidos"]
+        with self._local_lock:
+            self._local_telemetria.appendleft(local_doc)
         self.escritor.agregar("telemetria", doc)
 
         if info["volvio_online"]:
@@ -574,6 +668,9 @@ class Puente:
             "ultimo_ts": payload.get("timestamp"),
             "ultimo_recibido_ts": ms_to_iso(recibido_ms),
             "ultima_medicion": payload.get("medicion"),
+            "fuente": payload.get("fuente"),
+            "version": payload.get("version"),
+            "puerto": payload.get("puerto"),
             "evento_red": payload.get("evento_red"),
             "intervalo_s": payload.get("intervalo_s"),
             "seq": payload.get("seq"),
@@ -590,6 +687,21 @@ class Puente:
             self.contadores.incr("invalidos")
             return
         self.contadores.incr("alertas")
+        local_alerta = {
+            "id": f"local-alerta-{payload.get('casa_id')}-{int(recibido_ms)}",
+            "casa_id": payload.get("casa_id"),
+            "nombre": payload.get("nombre"),
+            "timestamp": payload.get("timestamp"),
+            "tipo": alerta.get("tipo"),
+            "severidad": alerta.get("severidad"),
+            "descripcion": alerta.get("descripcion"),
+            "valor": alerta.get("valor"),
+            "evento_red": alerta.get("evento_red"),
+            "fuente": payload.get("fuente") or alerta.get("fuente"),
+            "recibido_ts": ms_to_iso(recibido_ms),
+        }
+        with self._local_lock:
+            self._local_alertas.appendleft(local_alerta)
         self.escritor.agregar("alertas", {
             "casa_id": payload.get("casa_id"),
             "nombre": payload.get("nombre"),
@@ -599,6 +711,7 @@ class Puente:
             "descripcion": alerta.get("descripcion"),
             "valor": alerta.get("valor"),
             "evento_red": alerta.get("evento_red"),
+            "fuente": payload.get("fuente") or alerta.get("fuente"),
             "recibido_ts": ms_to_iso(recibido_ms),
             "servidor_ts": self.fs.SERVER_TIMESTAMP,
         })
@@ -607,10 +720,16 @@ class Puente:
         self.contadores.incr("status")
         evento = payload.get("evento")
         recibido_iso = ms_to_iso(recibido_ms)
-        self.escritor.guardar("sistema/simulador", {
+        estado_local = {
             **payload,
             "estado": "offline" if evento in ("SIMULADOR_DETENIDO", "SIMULADOR_DESCONECTADO") else "online",
             "recibido_ts": recibido_iso,
+            "actualizado_local_ts": recibido_iso,
+        }
+        with self._local_lock:
+            self._local_simulador = estado_local
+        self.escritor.guardar("sistema/simulador", {
+            **estado_local,
             "actualizado": self.fs.SERVER_TIMESTAMP,
         })
         # Los mensajes retained se re-entregan en cada (re)conexión: solo
@@ -694,9 +813,39 @@ class Puente:
             "escritos": self.escritor.escritos,
             "descartados": self.escritor.descartados,
             "errores_firestore": self.escritor.errores,
+            "firestore_habilitado": getattr(self.cfg, "firestore_habilitado", True),
             "mensajes": self.contadores.snapshot(),
             "dispositivos": self.monitor.resumen(),
         }
+
+    def snapshot_local(self):
+        """Snapshot JSON del canal local consumido por el dashboard."""
+        with self._local_lock:
+            telemetria = list(self._local_telemetria)
+            alertas = list(self._local_alertas)
+            simulador = dict(self._local_simulador) if self._local_simulador else None
+        puente = self.estado_puente("online" if not self._parar.is_set() else "offline")
+        # SERVER_TIMESTAMP es un sentinel de Firestore y no es serializable.
+        puente["heartbeat_ts"] = ms_to_iso(self._reloj() * 1000)
+        puente["canal_local"] = True
+        return {
+            "ok": True,
+            "generado_ts": ms_to_iso(self._reloj() * 1000),
+            "telemetria": telemetria,
+            "alertas": alertas,
+            "puente": puente,
+            "simulador": simulador,
+        }
+
+    def _arrancar_api_local(self):
+        host = getattr(self.cfg, "local_api_host", "127.0.0.1")
+        port = getattr(self.cfg, "local_api_port", 8765)
+        self._httpd = ThreadingHTTPServer((host, port), crear_handler_local(self))
+        self._http_thread = threading.Thread(
+            target=self._httpd.serve_forever, name="API-local", daemon=True,
+        )
+        self._http_thread.start()
+        log.info(f"✓ Canal local del dashboard en http://{host}:{port}/api/estado")
 
     def _bucle_mantenimiento(self):
         proximo_hb = 0.0
@@ -720,6 +869,9 @@ class Puente:
 
     # ── Ciclo de vida ──────────────────────────────────────
     def cargar_registro(self):
+        if not getattr(self.cfg, "firestore_habilitado", True):
+            log.info("Firestore desactivado: el dashboard usará el canal local en tiempo real")
+            return
         try:
             n = 0
             for snap in self.db.collection("dispositivos").stream():
@@ -730,7 +882,7 @@ class Puente:
             log.warning(f"No se pudo leer dispositivos/ ({e}); se arranca sin registro previo")
 
     def arrancar(self):
-        self.cargar_registro()
+        self._arrancar_api_local()
         self.escritor.start()
         self.escritor.guardar("sistema/puente", self.estado_puente("online"), merge=False)
 
@@ -739,11 +891,17 @@ class Puente:
         self._client.connect_async(self.cfg.host, self.cfg.port, keepalive=60)
         self._client.loop_start()
 
+        # La lectura inicial de Firestore puede tardar minutos si no hay red.
+        # Nunca debe retrasar MQTT ni el canal local del dashboard.
+        threading.Thread(target=self.cargar_registro, name="Registro", daemon=True).start()
         threading.Thread(target=self._bucle_mantenimiento, name="Mantenim.", daemon=True).start()
 
     def detener(self):
         log.info("Deteniendo puente…")
         self._parar.set()
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
         if self._client is not None:
             self._client.loop_stop()
             self._client.disconnect()

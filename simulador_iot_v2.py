@@ -32,6 +32,7 @@ import math
 import os
 import queue
 import random
+import sqlite3
 import ssl
 import threading
 import time
@@ -40,9 +41,12 @@ import logging.handlers
 from collections import defaultdict
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
+from pathlib import Path
 
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
+from control_cargas import EstadoCargas, crear_servidor_control
+from control_automatico import ControlAutomatico
 
 load_dotenv()
 
@@ -50,6 +54,27 @@ load_dotenv()
 # ══════════════════════════════════════════════════════════════
 # CONFIGURACIÓN — leída del .env con fallbacks razonables
 # ══════════════════════════════════════════════════════════════
+def parsear_ids_casas(valor: str) -> frozenset[int]:
+    """Convierte ``1,2,5`` en IDs numéricos de casas a excluir."""
+    ids: set[int] = set()
+    for item in valor.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        casa_id = int(item)
+        if casa_id < 1:
+            raise ValueError("Los IDs de CASA deben ser enteros positivos")
+        ids.add(casa_id)
+    return frozenset(ids)
+
+
+def parametro_tension(nombre, valor, minimo, maximo):
+    numero = float(os.getenv(nombre, str(valor)))
+    if not minimo <= numero <= maximo:
+        raise ValueError(f"{nombre} debe estar entre {minimo} y {maximo}")
+    return numero
+
+
 @dataclass
 class Config:
     # Broker
@@ -66,6 +91,10 @@ class Config:
     cantidad_casas:    int   = int(os.getenv("CANTIDAD_CASAS", "10"))
     intervalo_s:       int   = int(os.getenv("INTERVALO_SEGUNDOS", "5"))
     cola_max:          int   = int(os.getenv("COLA_MAX", "500"))
+    demo_tension:      bool  = os.getenv("DEMO_TENSION", "false").lower() == "true"
+    casas_excluidas: frozenset[int] = field(
+        default_factory=lambda: parsear_ids_casas(os.getenv("CASAS_EXCLUIDAS", ""))
+    )
 
     # Fallas simuladas: probabilidad por ciclo y por casa de quedarse sin
     # enviar datos durante FALLA_MIN_S–FALLA_MAX_S segundos (0 = desactivado)
@@ -81,11 +110,12 @@ class Config:
 
     # Logs
     log_level:         str   = os.getenv("LOG_LEVEL", "INFO")
+    log_file:          str   = os.getenv("LOG_FILE", "simulador_iot.log")
 
 
 CFG = Config()
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 
 def iso_now() -> str:
@@ -130,12 +160,13 @@ def setup_logging():
     ch.setFormatter(ColorFormatter(fmt, datefmt))
     root.addHandler(ch)
 
-    # Archivo con rotación (5 MB × 3 backups)
-    fh = logging.handlers.RotatingFileHandler(
-        "simulador_iot.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
-    )
-    fh.setFormatter(logging.Formatter(fmt, datefmt))
-    root.addHandler(fh)
+    # Archivo con rotación (5 MB × 3 backups). LOG_FILE vacío lo desactiva.
+    if CFG.log_file:
+        fh = logging.handlers.RotatingFileHandler(
+            CFG.log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
+        fh.setFormatter(logging.Formatter(fmt, datefmt))
+        root.addHandler(fh)
 
     return logging.getLogger(__name__)
 
@@ -199,11 +230,19 @@ class EstadoRed:
     delta_tension:    float = 0.0  # Desvío de tensión aplicado globalmente (V)
     delta_frecuencia: float = 0.0  # Desvío de frecuencia global (Hz)
     fin_evento:       float = 0.0  # timestamp de cuándo termina el evento
+    _inicio_demo:     float = field(default_factory=time.monotonic, init=False, repr=False)
     _lock:            object = field(default_factory=threading.Lock, repr=False)
 
     def tick(self):
         """Llamado cada intervalo para decidir si inicia/termina un evento de red."""
         with self._lock:
+            if CFG.demo_tension:
+                fases = (("", 0.0), ("baja_tension", -32.0), ("sobretension", 34.0))
+                indice = int((time.monotonic() - self._inicio_demo) // 30) % len(fases)
+                self.evento_activo, self.delta_tension = fases[indice]
+                self.delta_frecuencia = 0.0
+                return
+
             ahora = time.time()
 
             # Terminar evento activo
@@ -235,9 +274,9 @@ class EstadoRed:
                     f"(Δtensión={self.delta_tension:+.1f}V, Δfreq={self.delta_frecuencia:+.2f}Hz)"
                 )
 
-    def get_deltas(self) -> tuple[float, float]:
+    def lectura(self) -> tuple[float, float, str]:
         with self._lock:
-            return self.delta_tension, self.delta_frecuencia
+            return self.delta_tension, self.delta_frecuencia, self.evento_activo
 
 
 RED = EstadoRed()
@@ -258,6 +297,16 @@ PERFILES = [
     {"nombre": "Estudio / Home office",    "base_w": 1100, "variacion": 300,  "tension_base": 220, "tipo": "residencial"},
     {"nombre": "Local gastronómico",       "base_w": 3800, "variacion": 1000, "tension_base": 221, "tipo": "comercial"},
 ]
+
+
+def casas_habilitadas() -> list[tuple[int, dict]]:
+    """Devuelve perfiles activos sin los IDs reservados a dispositivos externos."""
+    limite = min(CFG.cantidad_casas, len(PERFILES))
+    return [
+        (casa_id, PERFILES[casa_id - 1])
+        for casa_id in range(1, limite + 1)
+        if casa_id not in CFG.casas_excluidas
+    ]
 
 
 # ══════════════════════════════════════════════════════════════
@@ -303,42 +352,240 @@ def factor_horario(hora: float, tipo_perfil: str) -> float:
 # ══════════════════════════════════════════════════════════════
 # GENERADOR DE MEDICIONES
 # ══════════════════════════════════════════════════════════════
+@dataclass(frozen=True)
+class EquipoSimulado:
+    id: str
+    nombre: str
+    nominal_w: int
+    modelo: str
+    uso: float | None = None  # Fracción del ciclo que se escala por horario. None = continuo.
+    inicio_manual: bool = False  # Encendido inicial para un equipo de uso intermitente.
+    prioridad: int = 1  # Los valores más bajos se desconectan primero.
+    critica: bool = False
+
+
+EQUIPOS_POR_CASA = {
+    3: (
+        EquipoSimulado("aire", "Aire acondicionado", 1400, "motor", 0.90, inicio_manual=True, prioridad=2),
+        EquipoSimulado("heladera", "Heladera", 150, "motor", prioridad=4, critica=True),
+        EquipoSimulado("iluminacion", "Iluminación del local", 100, "regulada", prioridad=3),
+        EquipoSimulado("horno", "Horno eléctrico", 3200, "resistiva", 0.15),
+    ),
+    4: (
+        EquipoSimulado("heladera", "Heladera eficiente", 110, "motor", prioridad=5, critica=True),
+        EquipoSimulado("luces", "Iluminación LED", 65, "regulada", 0.90, prioridad=4),
+        EquipoSimulado("bomba", "Bomba de agua", 550, "motor", 0.40, prioridad=3),
+        EquipoSimulado("termotanque", "Termotanque eléctrico", 2000, "resistiva", 0.45, prioridad=2),
+        EquipoSimulado("anafe", "Anafe eléctrico", 2400, "resistiva", 0.24),
+    ),
+    5: (
+        EquipoSimulado("luces", "Iluminación del taller", 240, "regulada", prioridad=5, critica=True),
+        EquipoSimulado("extractor", "Extractor", 500, "motor", 0.75, prioridad=4),
+        EquipoSimulado("compresor", "Compresor de aire", 2200, "motor", 0.61, prioridad=3),
+        EquipoSimulado("elevador", "Elevador hidráulico", 1800, "motor", 0.25, prioridad=2),
+        EquipoSimulado("soldadora", "Soldadora inverter", 2800, "regulada", 0.25),
+    ),
+    6: (
+        EquipoSimulado("heladera", "Heladera familiar", 210, "motor", prioridad=5, critica=True),
+        EquipoSimulado("luces", "Iluminación de la casa", 180, "regulada", 0.95, prioridad=4),
+        EquipoSimulado("lavarropas", "Lavarropas", 750, "motor", 0.55, prioridad=3),
+        EquipoSimulado("horno", "Horno eléctrico", 2800, "resistiva", 0.38),
+        EquipoSimulado("termotanque", "Termotanque familiar", 2400, "resistiva", 0.35, prioridad=2),
+    ),
+    7: (
+        EquipoSimulado("heladera", "Frigobar", 85, "motor", prioridad=5, critica=True),
+        EquipoSimulado("luces", "Luces del quincho", 60, "regulada", 0.45, prioridad=4),
+        EquipoSimulado("bomba", "Bomba de agua", 450, "motor", 0.18, prioridad=3),
+        EquipoSimulado("anafe", "Anafe portátil", 2000, "resistiva", 0.10, prioridad=2),
+        EquipoSimulado("calefactor", "Calefactor eléctrico", 2200, "resistiva", 0.10),
+    ),
+    8: (
+        EquipoSimulado("luces", "Iluminación de oficinas", 650, "regulada", 1.0, prioridad=3),
+        EquipoSimulado("puestos", "Puestos informáticos", 1800, "regulada", 0.95, prioridad=2),
+        EquipoSimulado("climatizacion", "Climatización central", 3500, "motor", 0.85),
+        EquipoSimulado("servidor", "Servidor de red", 480, "regulada", prioridad=4, critica=True),
+    ),
+    9: (
+        EquipoSimulado("router", "Router y red", 25, "regulada", prioridad=5, critica=True),
+        EquipoSimulado("pc", "Computadora y monitores", 400, "regulada", 0.95, prioridad=4),
+        EquipoSimulado("luces", "Iluminación del estudio", 80, "regulada", 0.70, prioridad=3),
+        EquipoSimulado("aire", "Aire acondicionado del estudio", 1500, "motor", 0.65, prioridad=2),
+        EquipoSimulado("pava", "Pava eléctrica", 2600, "resistiva", 0.10),
+    ),
+    10: (
+        EquipoSimulado("freezer", "Freezer comercial", 650, "motor", prioridad=5, critica=True),
+        EquipoSimulado("extractor", "Extractor de cocina", 550, "motor", 0.95, prioridad=4),
+        EquipoSimulado("horno", "Horno gastronómico", 3300, "resistiva", 0.62, prioridad=2),
+        EquipoSimulado("cafetera", "Cafetera", 1500, "resistiva", 0.40),
+        EquipoSimulado("luces", "Iluminación del salón", 250, "regulada", 0.95, prioridad=3),
+    ),
+}
+
+EXPONENTE_POR_MODELO = {"resistiva": 2, "motor": 1, "regulada": 0}
+TENSION_NOMINAL_V = 220.0
+
+
+def configurar_lineas() -> dict[int, tuple[float, float]]:
+    """Carga la resistencia y el umbral de baja tensión de cada línea simulada."""
+    return {
+        casa_id: (
+            parametro_tension(f"CASA_{casa_id:02d}_RESISTENCIA_OHM", 1.5, 0, 5),
+            parametro_tension(f"CASA_{casa_id:02d}_TENSION_BAJA_V", 195, 1, 245),
+        )
+        for casa_id in EQUIPOS_POR_CASA
+        if casa_id not in CFG.casas_excluidas
+    }
+
+
+LINEAS_SIMULADAS = configurar_lineas()
+
+
+def inicializar_control(casa_id: int, ruta) -> EstadoCargas | None:
+    equipos = EQUIPOS_POR_CASA.get(casa_id)
+    if equipos is None or casa_id in CFG.casas_excluidas:
+        return None
+    return EstadoCargas(ruta, f"CASA_{casa_id:02d}", {
+        equipo.id: equipo.uso is None or equipo.inicio_manual for equipo in equipos
+    })
+
+
+def simular_equipos(casa_id: int, equipos: tuple[EquipoSimulado, ...], ahora: datetime,
+                   factor_horario: float, tension_v: float, pico: bool, estados=None, *, redondear=True) -> list[dict]:
+    """Simulación de uso y potencia respecto a 220 V, con un modelo por tipo de carga."""
+    segundos = int(ahora.timestamp())
+    relacion_tension = max(tension_v, 0) / TENSION_NOMINAL_V
+    lecturas = []
+    for indice, equipo in enumerate(equipos):
+        # Ciclos desplazados para que los equipos de distintas casas no arranquen juntos.
+        ciclo_s = 120 + 30 * indice
+        fase = ((segundos + casa_id * 17 + indice * 31) % ciclo_s) / ciclo_s
+        if estados is None:
+            encendido = tension_v > 0 and (pico or equipo.uso is None or fase < equipo.uso * factor_horario)
+        else:
+            encendido = estados[equipo.id]
+        consumo = 0
+        if encendido:
+            carga = 1.0
+            if equipo.modelo != "resistiva" and not pico:
+                carga = 0.85 + 0.15 * math.sin(2 * math.pi * fase)
+            consumo = equipo.nominal_w * carga * relacion_tension ** EXPONENTE_POR_MODELO[equipo.modelo]
+            if redondear:
+                consumo = round(consumo)
+        lecturas.append({
+            "id": equipo.id,
+            "nombre": equipo.nombre,
+            "potencia_nominal_w": equipo.nominal_w,
+            "encendido": encendido,
+            "consumo_activo_w": consumo,
+        })
+    return lecturas
+
+
+def resolver_tension(fuente_v, resistencia_ohm, fp, potencias_nominales):
+    """Resuelve V + R · P(V)/(V · FP) = Vfuente para una muestra."""
+    def potencias(v):
+        # Por debajo de 160 V la carga regulada pierde regulación. El tramo
+        # resistivo limita la demanda y mantiene acotada la corriente si V → 0.
+        factores = {
+            "regulada": min(1, v / 160) ** 2,
+            "motor": v / TENSION_NOMINAL_V,
+            "resistiva": (v / TENSION_NOMINAL_V) ** 2,
+        }
+        return [w * factores[modelo] for modelo, w in potencias_nominales]
+
+    inferior, superior = 0.0, fuente_v
+    if resistencia_ohm and any(w for _, w in potencias_nominales):
+        for _ in range(36):
+            v = (inferior + superior) / 2
+            corriente = sum(potencias(v)) / (v * fp)
+            if v + resistencia_ohm * corriente > fuente_v:
+                superior = v
+            else:
+                inferior = v
+        tension = (inferior + superior) / 2
+    else:
+        tension = fuente_v
+    activos = potencias(tension)
+    corriente = sum(activos) / (tension * fp)
+    return tension, corriente, activos
+
+
+def aplicar_potencia(medicion, consumo, corriente=None):
+    consumo = round(consumo, 1)
+    tension, fp = medicion["tension_v"], medicion["factor_potencia"]
+    aparente = round(consumo / fp, 1) if fp > 0 else 0.0
+    corriente_a = round(aparente / tension, 2) if tension > 0 else 0.0
+    medicion.update(
+        consumo_w=consumo,
+        potencia_aparente_va=aparente,
+        potencia_reactiva_var=round(math.sqrt(max(0, aparente**2 - consumo**2)), 1),
+        corriente_a=corriente_a if corriente is None else round(corriente, 3),
+    )
+
+
+def aplicar_cargas(casa_id, medicion, instante, *, estados=None, pico=False):
+    modelo = medicion.get("modelo_tension")
+    inventario = EQUIPOS_POR_CASA[casa_id]
+    equipos = simular_equipos(
+        casa_id, inventario, instante, medicion["factor_horario"],
+        TENSION_NOMINAL_V if modelo else medicion["tension_v"],
+        pico=pico, estados=estados, redondear=modelo is None,
+    )
+    corriente = None
+    if modelo:
+        fuente = modelo["fuente_v"]
+        tension, corriente, potencias = resolver_tension(
+            fuente, modelo["resistencia_ohm"], medicion["factor_potencia"],
+            [(equipo.modelo, lectura["consumo_activo_w"]) for equipo, lectura in zip(inventario, equipos)],
+        )
+        medicion["tension_v"] = round(tension, 2)
+        medicion["modelo_tension"] = {**modelo, "caida_v": round(fuente - tension, 2)}
+        for equipo, consumo in zip(equipos, potencias):
+            equipo["consumo_activo_w"] = round(consumo)
+    medicion["electrodomesticos"] = equipos
+    aplicar_potencia(medicion, sum(e["consumo_activo_w"] for e in equipos), corriente)
+
+
+def aplicar_estado_manual(casa_id, medicion, instante, estados, limite_w):
+    aplicar_cargas(casa_id, medicion, instante, estados=estados)
+    medicion["limite_w"] = limite_w
+
+
 def generar_medicion(
     casa_id: int,
     perfil: dict,
-    consumo_anterior: float
+    consumo_anterior: float,
+    control: EstadoCargas | None = None,
+    *,
+    solo_entrada: bool = False,
 ) -> tuple[dict, float]:
     """
-    Genera una medición eléctrica realista.
     Retorna (medicion_dict, nuevo_consumo_watts).
-
-    Cambios respecto a v1:
-    - Aplica curva horaria al consumo base
-    - Suaviza cambios de consumo (inercia, no saltos abruptos)
-    - Incorpora el estado global de la red (correlación entre casas)
-    - Con 4% de probabilidad inyecta una anomalía individual
+    Con inventario, el consumo se deriva de los equipos. Para el resto se
+    usa el perfil agregado con curva horaria y suavizado.
     """
     ahora = datetime.now(timezone.utc)
     hora_utc = ahora.hour + ahora.minute / 60.0
 
-    # ── 1. Consumo con curva horaria y suavizado ─────────────
+    # ── 1. Uso según hora y perfil ───────────────────────────
     fh = factor_horario(hora_utc, perfil["tipo"])
-    consumo_objetivo = perfil["base_w"] * fh + random.uniform(
-        -perfil["variacion"] * 0.5, perfil["variacion"] * 0.5
-    )
-    # Suavizado exponencial: inercia del 70% para evitar saltos
-    alpha = 0.30
-    consumo = alpha * consumo_objetivo + (1 - alpha) * consumo_anterior
-    consumo = max(10.0, consumo)
+    equipos = EQUIPOS_POR_CASA.get(casa_id)
+    if equipos is None:
+        consumo_objetivo = perfil["base_w"] * fh + random.uniform(
+            -perfil["variacion"] * 0.5, perfil["variacion"] * 0.5
+        )
+        # Suavizado exponencial: inercia del 70% para evitar saltos
+        alpha = 0.30
+        consumo = max(10.0, alpha * consumo_objetivo + (1 - alpha) * consumo_anterior)
 
     # ── 2. Tensión y frecuencia base ─────────────────────────
     tension    = perfil["tension_base"] + random.gauss(0, 1.5)
     frecuencia = 50.0 + random.gauss(0, 0.1)
 
     # ── 3. Aplicar estado global de la red ───────────────────
-    delta_t, delta_f = RED.get_deltas()
-    tension    += delta_t
-    frecuencia += delta_f
+    delta_t, delta_f, evento_red = RED.lectura()
+    tension = round(tension + delta_t, 1)
+    frecuencia = round(frecuencia + delta_f, 2)
 
     # ── 4. Factor de potencia ─────────────────────────────────
     factor_potencia = round(random.uniform(0.87, 0.99), 3)
@@ -346,46 +593,49 @@ def generar_medicion(
     # ── 5. Anomalía individual (independiente de la red) ──────
     tipo_anomalia = None
     if random.random() < 0.04:
-        tipo_anomalia = random.choice([
-            "pico_consumo",
-            "factor_potencia_bajo",
-        ])
-        if tipo_anomalia == "pico_consumo":
+        tipo_anomalia = random.choice(["pico_consumo", "factor_potencia_bajo"])
+        if (control is not None or solo_entrada) and tipo_anomalia == "pico_consumo":
+            tipo_anomalia = None
+        if tipo_anomalia == "pico_consumo" and equipos is None:
             consumo = random.uniform(CFG.consumo_max * 1.05, CFG.consumo_max * 1.5)
         elif tipo_anomalia == "factor_potencia_bajo":
             factor_potencia = round(random.uniform(0.45, 0.74), 3)
 
-    # ── 6. Derivados eléctricos ───────────────────────────────
-    tension    = round(tension, 1)
-    frecuencia = round(frecuencia, 2)
-    consumo    = round(consumo, 1)
-
-    potencia_aparente = round(consumo / factor_potencia, 1) if factor_potencia > 0 else 0.0
-    potencia_reactiva = 0.0
-    if potencia_aparente > consumo:
-        potencia_reactiva = round(math.sqrt(potencia_aparente**2 - consumo**2), 1)
-    corriente = round(potencia_aparente / tension, 2) if tension > 0 else 0.0
-
     medicion = {
         "casa_id":   f"CASA_{casa_id:02d}",
         "nombre":    perfil["nombre"],
+        "fuente":    "simulador_python",
         "timestamp": ahora.isoformat(),
         "medicion": {
             "tension_v":            tension,
-            "consumo_w":            consumo,
-            "corriente_a":          corriente,
             "factor_potencia":      factor_potencia,
-            "potencia_aparente_va": potencia_aparente,
-            "potencia_reactiva_var":potencia_reactiva,
             "frecuencia_hz":        frecuencia,
             "factor_horario":       fh,
             "hora_utc":             round(hora_utc, 2),
         },
-        "evento_red":        RED.evento_activo or None,
+        "evento_red":        evento_red or None,
         "_anomalia_local":   tipo_anomalia,
     }
-
-    return medicion, consumo
+    m = medicion["medicion"]
+    linea = LINEAS_SIMULADAS.get(casa_id)
+    if linea is not None:
+        resistencia_ohm, umbral_bajo_v = linea
+        m["modelo_tension"] = {
+            "fuente_v": round(TENSION_NOMINAL_V + delta_t, 2),
+            "resistencia_ohm": resistencia_ohm,
+            "umbral_bajo_v": umbral_bajo_v,
+        }
+    if solo_entrada:
+        return medicion, consumo_anterior
+    if control is not None:
+        aplicar_estado_manual(casa_id, m, ahora, control.estados, control.limite_w)
+    elif equipos is not None:
+        aplicar_cargas(casa_id, m, ahora, pico=tipo_anomalia == "pico_consumo")
+        if tipo_anomalia == "pico_consumo" and m["consumo_w"] <= CFG.consumo_max:
+            medicion["_anomalia_local"] = None
+    else:
+        aplicar_potencia(m, consumo)
+    return medicion, m["consumo_w"]
 
 
 # ══════════════════════════════════════════════════════════════
@@ -394,12 +644,13 @@ def generar_medicion(
 def detectar_anomalias(medicion: dict) -> list[dict]:
     alertas = []
     m = medicion["medicion"]
+    tension_min = m.get("modelo_tension", {}).get("umbral_bajo_v", CFG.tension_min)
 
     checks = [
-        (m["tension_v"] < CFG.tension_min,
+        (m["tension_v"] < tension_min,
          "BAJA_TENSION",
          "ALTA" if m["tension_v"] < 185 else "MEDIA",
-         f"Tensión {m['tension_v']}V bajo mínimo ({CFG.tension_min}V)",
+         f"Tensión {m['tension_v']}V bajo mínimo ({tension_min}V)",
          m["tension_v"]),
 
         (m["tension_v"] > CFG.tension_max,
@@ -613,12 +864,26 @@ FALLAS = RegistroFallas()
 # HILO SIMULADOR POR CASA
 # ══════════════════════════════════════════════════════════════
 class SimuladorCasa(threading.Thread):
-    def __init__(self, casa_id: int, perfil: dict, gestor: GestorMQTT):
+    def __init__(
+        self,
+        casa_id: int,
+        perfil: dict,
+        gestor: GestorMQTT,
+        gestiona_red: bool = False,
+        control: EstadoCargas | None = None,
+        control_auto: bool = True,
+    ):
         super().__init__(name=f"Casa-{casa_id:02d}", daemon=True)
         self.casa_id  = casa_id
         self.casa_key = f"CASA_{casa_id:02d}"
         self.perfil   = perfil
         self.gestor   = gestor
+        self.gestiona_red = gestiona_red
+        self.control = control
+        self._bloqueo_medicion = threading.Lock()
+        self._ultima_lectura = None
+        self._instante_muestra = None
+        self._fecha_publicada = ""
         self.topic_t  = f"iot/casas/{self.casa_key}/telemetria"
         self.topic_a  = f"iot/casas/{self.casa_key}/alertas"
         # Estado previo para suavizado de consumo
@@ -627,6 +892,95 @@ class SimuladorCasa(threading.Thread):
         self._seq = 0
         # Fin de la falla simulada en curso (0 = funcionando)
         self._falla_hasta = 0.0
+        self.automatico = None
+        if control_auto and control is not None and casa_id in LINEAS_SIMULADAS:
+            prioridades = {equipo.id: (equipo.prioridad, equipo.critica) for equipo in EQUIPOS_POR_CASA[casa_id]}
+            self.automatico = ControlAutomatico(
+                control, self.calcular_cargas, self.publicar_resuelta, prioridades=prioridades,
+            )
+
+    def calcular_cargas(self, medicion, instante, estados, limite):
+        proyectada = medicion.copy()
+        aplicar_estado_manual(self.casa_id, proyectada, instante, estados, limite)
+        return proyectada
+
+    def publicar_resuelta(self, lectura, comando):
+        # El publicador de la casa asigna las secuencias e invoca MQTT.
+        if (not comando or not self._falla_hasta) and lectura["timestamp"] >= self._fecha_publicada:
+            self._fecha_publicada = lectura["timestamp"]
+            self._publicar_medicion(lectura, muestra=False)
+
+    def estado_control(self):
+        if self.automatico is not None:
+            return self.automatico.snapshot()
+        return {"lectura": self.lectura_control()}
+
+    def lectura_control(self):
+        with self._bloqueo_medicion:
+            return self._ultima_lectura
+
+    def comando_control(self, datos):
+        if self.automatico is not None:
+            return self.automatico.comando(datos)
+        with self._bloqueo_medicion:
+            anterior = self._ultima_lectura
+            if anterior is None:
+                return 503, {"error": "Esperando la primera lectura de la vivienda."}
+            limite = self.control.limite_w
+            estados = self.control.estados.copy()
+            equipo = datos.get("equipo_id")
+            if set(datos) == {"limite_w"}:
+                limite = datos["limite_w"]
+                if type(limite) is not int or not 1 <= limite <= 100000:
+                    return 400, {"error": "Ingresá un límite entero entre 1 y 100.000 W."}
+            elif (set(datos) == {"equipo_id", "encendido"} and isinstance(equipo, str)
+                  and equipo in estados and type(datos["encendido"]) is bool):
+                estados[equipo] = datos["encendido"]
+            else:
+                return 400, {"error": "Indicá un electrodoméstico válido y el estado solicitado."}
+
+            if limite == self.control.limite_w and estados == self.control.estados:
+                return 200, {"lectura": anterior}
+
+            # Mantener las condiciones de la última muestra. Si hay un modelo
+            # de línea, se conserva la fuente y se vuelve a resolver la tensión.
+            m = anterior["medicion"].copy()
+            aplicar_estado_manual(self.casa_id, m, self._instante_muestra, estados, limite)
+            proyectada = m["consumo_w"]
+            if equipo is not None and estados[equipo] and proyectada > limite:
+                return 409, {
+                    "error": "El encendido superaría el límite de potencia.",
+                    "potencia_proyectada_w": proyectada,
+                    "limite_w": limite,
+                    "lectura": anterior,
+                }
+
+            self.control.confirmar(limite, estados)
+            confirmada = {**anterior, "medicion": m}
+            if not self._falla_hasta:
+                self._publicar_medicion({**confirmada, "timestamp": iso_now()}, muestra=False)
+            else:
+                # El control es local. Durante una falla simulada se conserva
+                # el cambio y MQTT lo refleja cuando el dispositivo se recupera.
+                self._ultima_lectura = confirmada
+            return 200, {"lectura": self._ultima_lectura}
+
+    def _publicar_medicion(self, lectura, muestra=True):
+        if muestra:
+            self._instante_muestra = datetime.fromisoformat(lectura["timestamp"])
+        self._seq += 1
+        lectura = {**lectura, "seq": self._seq, "intervalo_s": CFG.intervalo_s, "version": VERSION}
+        self._ultima_lectura = lectura
+        self.gestor.publicar(self.topic_t, lectura, qos=1)
+        for alerta in detectar_anomalias(lectura):
+            self.gestor.publicar(self.topic_a, {
+                "casa_id": self.casa_key,
+                "nombre": lectura["nombre"],
+                "timestamp": lectura["timestamp"],
+                "alerta": alerta,
+            }, qos=2)
+            METRICAS.incr_alerta(alerta["tipo"])
+            log.warning(f"[{self.name}] ⚠  [{alerta['severidad']}] {alerta['tipo']}: {alerta['descripcion']}")
 
     def _en_falla(self) -> bool:
         """Decide si la casa está (o entra) en una falla simulada.
@@ -650,6 +1004,8 @@ class SimuladorCasa(threading.Thread):
         return False
 
     def run(self):
+        if self.automatico is not None:
+            self.automatico.arrancar()
         # Arranque escalonado: evita ráfaga inicial al broker
         time.sleep(self.casa_id * 0.4)
         log.info(f"[{self.name}] Iniciado → {self.perfil['nombre']} ({self.perfil['tipo']})")
@@ -659,47 +1015,35 @@ class SimuladorCasa(threading.Thread):
                 # Tick de estado de red (solo un hilo lo hace, los demás leen).
                 # Va antes del chequeo de falla para que la red siga evolucionando
                 # aunque la casa 1 esté caída.
-                if self.casa_id == 1:
+                if self.gestiona_red:
                     RED.tick()
 
-                if self._en_falla():
+                if self.automatico is not None:
+                    if not self._en_falla():
+                        entrada, _ = generar_medicion(
+                            self.casa_id, self.perfil, self._consumo_prev, solo_entrada=True,
+                        )
+                        self.automatico.muestra(entrada)
                     time.sleep(CFG.intervalo_s)
                     continue
 
-                medicion, self._consumo_prev = generar_medicion(
-                    self.casa_id, self.perfil, self._consumo_prev
-                )
-                self._seq += 1
-                medicion["seq"]         = self._seq
-                medicion["intervalo_s"] = CFG.intervalo_s
-                medicion["version"]     = VERSION
+                with self._bloqueo_medicion:
+                    medicion = None
+                    if not self._en_falla():
+                        medicion, self._consumo_prev = generar_medicion(
+                            self.casa_id, self.perfil, self._consumo_prev, self.control
+                        )
+                        self._publicar_medicion(medicion)
 
-                # Publicar telemetría
-                self.gestor.publicar(self.topic_t, medicion, qos=1)
-
-                m = medicion["medicion"]
-                log.info(
-                    f"[{self.name}] "
-                    f"{m['tension_v']:5.1f}V | "
-                    f"{m['consumo_w']:6.0f}W | "
-                    f"FP={m['factor_potencia']:.2f} | "
-                    f"FH={m['factor_horario']:.2f}"
-                    + (f" | RED:{medicion['evento_red']}" if medicion["evento_red"] else "")
-                )
-
-                # Detectar y publicar alertas
-                for alerta in detectar_anomalias(medicion):
-                    payload_alerta = {
-                        "casa_id":   medicion["casa_id"],
-                        "nombre":    medicion["nombre"],
-                        "timestamp": medicion["timestamp"],
-                        "alerta":    alerta,
-                    }
-                    self.gestor.publicar(self.topic_a, payload_alerta, qos=2)
-                    METRICAS.incr_alerta(alerta["tipo"])
-                    log.warning(
-                        f"[{self.name}] ⚠  [{alerta['severidad']}] "
-                        f"{alerta['tipo']}: {alerta['descripcion']}"
+                if medicion is not None:
+                    m = medicion["medicion"]
+                    log.info(
+                        f"[{self.name}] "
+                        f"{m['tension_v']:5.1f}V | "
+                        f"{m['consumo_w']:6.0f}W | "
+                        f"FP={m['factor_potencia']:.2f} | "
+                        f"FH={m['factor_horario']:.2f}"
+                        + (f" | RED:{medicion['evento_red']}" if medicion["evento_red"] else "")
                     )
 
             except Exception as e:
@@ -731,7 +1075,7 @@ class HeartbeatThread(threading.Thread):
                 status = {
                     "evento": "HEARTBEAT",
                     "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "casas_activas": CFG.cantidad_casas,
+                    "casas_activas": len(casas_habilitadas()),
                     "intervalo_s": CFG.intervalo_s,
                     "evento_red": RED.evento_activo or None,
                     "cola_offline": snap["mensajes_en_cola"],
@@ -755,12 +1099,19 @@ class HeartbeatThread(threading.Thread):
 # MAIN
 # ══════════════════════════════════════════════════════════════
 def main():
+    casas = casas_habilitadas()
+    ids_casas = [casa_id for casa_id, _ in casas]
     log.info("═" * 62)
     log.info("  SIMULADOR IoT v2 — Sistema de Monitoreo Eléctrico")
-    log.info(f"  {CFG.cantidad_casas} casas | Intervalo: {CFG.intervalo_s}s")
+    log.info(f"  {len(casas)} casas simuladas | Intervalo: {CFG.intervalo_s}s")
+    if CFG.casas_excluidas:
+        reservadas = ", ".join(f"CASA_{i:02d}" for i in sorted(CFG.casas_excluidas))
+        log.info(f"  Reservadas para fuentes externas: {reservadas}")
     log.info(f"  Broker: {CFG.host}:{CFG.port} | TLS: {CFG.tls}")
     log.info(f"  Fallas simuladas: p={CFG.prob_falla} por ciclo "
              f"({CFG.falla_min_s:.0f}–{CFG.falla_max_s:.0f}s)")
+    if CFG.demo_tension:
+        log.info("  Demo de tensión: normal → baja → alta, 30s por fase")
     log.info("═" * 62)
 
     # Cola offline compartida entre todos los hilos
@@ -779,24 +1130,49 @@ def main():
     gestor.publicar("iot/casas/status", {
         "evento":          "SIMULADOR_INICIADO",
         "timestamp":       datetime.now(timezone.utc).isoformat(),
-        "casas_activas":   CFG.cantidad_casas,
+        "casas_activas":   len(casas),
         "intervalo_s":     CFG.intervalo_s,
         "version":         VERSION,
     }, qos=1, retain=True)
 
     # Lanzar hilos de casas
+    ruta_control = os.getenv("CONTROL_CARGAS_DB") or Path(__file__).with_name("control_cargas.sqlite3")
     hilos = []
-    for i, perfil in enumerate(PERFILES[:CFG.cantidad_casas], start=1):
-        h = SimuladorCasa(casa_id=i, perfil=perfil, gestor=gestor)
+    for posicion, (casa_id, perfil) in enumerate(casas):
+        try:
+            control = inicializar_control(casa_id, ruta_control)
+        except sqlite3.Error as error:
+            log.error("Control de cargas no disponible para CASA_%02d: %s", casa_id, error)
+            control = None
+        h = SimuladorCasa(
+            casa_id=casa_id,
+            perfil=perfil,
+            gestor=gestor,
+            gestiona_red=(posicion == 0),
+            control=control,
+        )
         h.start()
         hilos.append(h)
+
+    servidor_control = None
+    casas_controladas = {h.casa_key: h for h in hilos if h.control is not None}
+    if casas_controladas:
+        puerto = int(os.getenv("CONTROL_CARGAS_PORT", "8766"))
+        origenes = os.getenv("CONTROL_CARGAS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+        try:
+            servidor_control = crear_servidor_control(puerto, casas_controladas, set(origenes.split(",")))
+        except OSError as error:
+            log.error("No se pudo abrir el control local de cargas: %s", error)
+        else:
+            threading.Thread(target=servidor_control.serve_forever, daemon=True).start()
+            log.info("Control de cargas activo en http://127.0.0.1:%s", puerto)
 
     # Lanzar heartbeat
     HeartbeatThread(gestor).start()
 
-    log.info(f"\n{CFG.cantidad_casas} hilos activos. Topics:")
-    log.info(f"  iot/casas/CASA_01/telemetria … CASA_{CFG.cantidad_casas:02d}/telemetria")
-    log.info(f"  iot/casas/CASA_01/alertas    … CASA_{CFG.cantidad_casas:02d}/alertas")
+    log.info(f"\n{len(casas)} hilos activos: {', '.join(f'CASA_{i:02d}' for i in ids_casas)}")
+    log.info("  iot/casas/{CASA_ID}/telemetria")
+    log.info("  iot/casas/{CASA_ID}/alertas")
     log.info(f"  iot/casas/status  (heartbeat cada {HeartbeatThread.INTERVALO}s, retained)")
     log.info(f"  iot/casas/metricas")
     log.info("\nCtrl+C para detener.\n")
@@ -806,6 +1182,9 @@ def main():
             time.sleep(1)
     except KeyboardInterrupt:
         log.info("\nDeteniendo simulador…")
+        if servidor_control is not None:
+            servidor_control.shutdown()
+            servidor_control.server_close()
         gestor.publicar("iot/casas/status", {
             "evento":    "SIMULADOR_DETENIDO",
             "timestamp": datetime.now(timezone.utc).isoformat(),
