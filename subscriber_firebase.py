@@ -725,6 +725,7 @@ class Puente:
             "version": payload.get("version"), "puerto": payload.get("puerto"),
             "evento_red": payload.get("evento_red"), "intervalo_s": payload.get("intervalo_s"),
             "seq": payload.get("seq"), "latencia_ms": latencias,
+            "accion_remota": payload.get("accion_remota"),
             "mensajes_perdidos": (self.monitor.estado(casa_id) or {}).get("perdidos", 0),
         }
         with self._local_lock:
@@ -732,7 +733,10 @@ class Puente:
         with self._lock:
             self._registro_pendientes[casa_id] = self._registro_pendientes.get(casa_id, 0) + 1
             ultimo = self._registro_ultimo.get(casa_id, 0)
-            urgente = info["nuevo"] or info["volvio_online"] or info["perdidos"] or payload.get("decision_cargas")
+            urgente = (
+                info["nuevo"] or info["volvio_online"] or info["perdidos"]
+                or payload.get("decision_cargas") or payload.get("accion_remota")
+            )
             if not urgente and (recibido_ms / 1000 - ultimo) < self.cfg.registro_throttle_s:
                 return
             pendientes = self._registro_pendientes.pop(casa_id, 0)

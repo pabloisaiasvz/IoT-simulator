@@ -47,6 +47,7 @@ import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
 from control_cargas import EstadoCargas, crear_servidor_control
 from control_automatico import ControlAutomatico
+from telegram_bot import TelegramBot
 
 load_dotenv()
 
@@ -111,6 +112,11 @@ class Config:
     # Logs
     log_level:         str   = os.getenv("LOG_LEVEL", "INFO")
     log_file:          str   = os.getenv("LOG_FILE", "simulador_iot.log")
+
+    # Telegram
+    telegram_bot_token: str  = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    telegram_chat_id:   str  = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    telegram_cooldown_s: float = float(os.getenv("TELEGRAM_COOLDOWN_S", "60"))
 
 
 CFG = Config()
@@ -872,6 +878,7 @@ class SimuladorCasa(threading.Thread):
         gestiona_red: bool = False,
         control: EstadoCargas | None = None,
         control_auto: bool = True,
+        telegram: TelegramBot | None = None,
     ):
         super().__init__(name=f"Casa-{casa_id:02d}", daemon=True)
         self.casa_id  = casa_id
@@ -880,7 +887,12 @@ class SimuladorCasa(threading.Thread):
         self.gestor   = gestor
         self.gestiona_red = gestiona_red
         self.control = control
+        self.equipos = EQUIPOS_POR_CASA.get(casa_id, ())
+        self.telegram = telegram
         self._bloqueo_medicion = threading.Lock()
+        self._accion_remota_lock = threading.Lock()
+        self._ultima_accion_remota = None
+        self._accion_remota_hasta = 0.0
         self._ultima_lectura = None
         self._instante_muestra = None
         self._fecha_publicada = ""
@@ -965,14 +977,38 @@ class SimuladorCasa(threading.Thread):
                 self._ultima_lectura = confirmada
             return 200, {"lectura": self._ultima_lectura}
 
+    def registrar_accion_remota(
+        self,
+        equipos: list[str],
+        origen: str = "telegram",
+        accion: str = "apagar",
+        duracion_s: float = 30.0,
+    ):
+        with self._accion_remota_lock:
+            self._ultima_accion_remota = {
+                "origen": origen,
+                "accion": accion,
+                "equipos": list(equipos),
+                "timestamp": iso_now(),
+            }
+            self._accion_remota_hasta = time.monotonic() + duracion_s
+
     def _publicar_medicion(self, lectura, muestra=True):
         if muestra:
             self._instante_muestra = datetime.fromisoformat(lectura["timestamp"])
         self._seq += 1
-        lectura = {**lectura, "seq": self._seq, "intervalo_s": CFG.intervalo_s, "version": VERSION}
+        with self._accion_remota_lock:
+            accion_remota = (
+                self._ultima_accion_remota
+                if self._ultima_accion_remota is not None and time.monotonic() < self._accion_remota_hasta
+                else None
+            )
+        extra = {"accion_remota": accion_remota} if accion_remota is not None else {}
+        lectura = {**lectura, **extra, "seq": self._seq, "intervalo_s": CFG.intervalo_s, "version": VERSION}
         self._ultima_lectura = lectura
         self.gestor.publicar(self.topic_t, lectura, qos=1)
-        for alerta in detectar_anomalias(lectura):
+        alertas = detectar_anomalias(lectura)
+        for alerta in alertas:
             self.gestor.publicar(self.topic_a, {
                 "casa_id": self.casa_key,
                 "nombre": lectura["nombre"],
@@ -981,6 +1017,8 @@ class SimuladorCasa(threading.Thread):
             }, qos=2)
             METRICAS.incr_alerta(alerta["tipo"])
             log.warning(f"[{self.name}] ⚠  [{alerta['severidad']}] {alerta['tipo']}: {alerta['descripcion']}")
+        if self.telegram is not None:
+            self.telegram.notificar_alerta(lectura, alertas)
 
     def _en_falla(self) -> bool:
         """Decide si la casa está (o entra) en una falla simulada.
@@ -1135,6 +1173,13 @@ def main():
         "version":         VERSION,
     }, qos=1, retain=True)
 
+    # Bot de Telegram (opcional, se desactiva si faltan TOKEN/CHAT_ID)
+    telegram = TelegramBot(
+        CFG.telegram_bot_token,
+        CFG.telegram_chat_id,
+        cooldown_s=CFG.telegram_cooldown_s,
+    )
+
     # Lanzar hilos de casas
     ruta_control = os.getenv("CONTROL_CARGAS_DB") or Path(__file__).with_name("control_cargas.sqlite3")
     hilos = []
@@ -1150,9 +1195,13 @@ def main():
             gestor=gestor,
             gestiona_red=(posicion == 0),
             control=control,
+            telegram=telegram,
         )
         h.start()
         hilos.append(h)
+
+    telegram.registrar_casas({h.casa_key: h for h in hilos})
+    telegram.iniciar()
 
     servidor_control = None
     casas_controladas = {h.casa_key: h for h in hilos if h.control is not None}
@@ -1182,6 +1231,7 @@ def main():
             time.sleep(1)
     except KeyboardInterrupt:
         log.info("\nDeteniendo simulador…")
+        telegram.detener()
         if servidor_control is not None:
             servidor_control.shutdown()
             servidor_control.server_close()
