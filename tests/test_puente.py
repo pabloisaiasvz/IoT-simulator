@@ -4,9 +4,15 @@ Ejecutar desde la carpeta IoT-simulator:
     python -m unittest discover -s tests -v
 """
 
+import json
 import os
 import sys
+import threading
 import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -46,11 +52,12 @@ class FakeBatch:
     def set(self, ref, data, merge=False):
         self.ops.append((ref.path, data, merge))
 
-    def commit(self):
+    def commit(self, **_):
         if self.db.fallos_pendientes > 0:
             self.db.fallos_pendientes -= 1
             raise RuntimeError("Firestore no disponible")
         self.db.commits.append(self.ops)
+        return [SimpleNamespace(update_time=self.db.commit_ts) for _ in self.ops]
 
 
 class FakeDB:
@@ -59,6 +66,7 @@ class FakeDB:
         self.commits = []
         self.fallos_pendientes = 0
         self.stream_docs = {}
+        self.commit_ts = datetime(2027, 1, 15, 8, 0, 1, tzinfo=timezone.utc)
 
     def batch(self):
         return FakeBatch(self)
@@ -321,6 +329,49 @@ class TestPuente(unittest.TestCase):
         self.assertEqual(doc["medicion"], payload["medicion"])
         self.assertEqual(registro["ultima_medicion"], payload["medicion"])
         self.assertEqual(self.p.snapshot_local()["telemetria"][0]["medicion"], payload["medicion"])
+
+    def test_decision_persistida_y_hora_real_del_commit(self):
+        payload = lectura(casa="CASA_03", decision_cargas={
+            "timestamp": "2027-01-15T08:00:00+00:00", "acciones": [{"accion": "desconectar"}],
+            "respuesta_ms": 4.5,
+        })
+        operaciones_pendientes = self.recibir(payload, dt=0.3)
+        local = self.p.snapshot_local()["telemetria"][0]
+        self.assertNotIn("servidor_ts", local)
+        evento = next(op[2] for op in operaciones_pendientes if op[1] == "eventos")
+        self.assertEqual(evento["tipo"], "CONTROL_CARGAS")
+        self.assertEqual(evento["decision"], payload["decision_cargas"])
+        self.assertTrue(self.p.escritor.escribir_lote(operaciones_pendientes))
+        self.assertEqual(self.p.snapshot_local()["telemetria"][0]["servidor_ts"], self.p.db.commit_ts.isoformat())
+        remota = next(doc for ruta, doc, _ in self.p.db.commits[0] if ruta.startswith("telemetria/"))
+        self.assertEqual(local["id"], remota["id"])
+
+    def test_historial_solo_en_la_api_local_con_origen_permitido(self):
+        self.p.cfg.local_api_port = 0
+        self.p.cfg.local_api_origins = {"http://localhost:3000"}
+        llamadas = []
+
+        def historial(*args):
+            llamadas.append(args)
+            return {"lecturas": [{"servidor_ts": self.p.db.commit_ts}]}
+
+        self.p.historial_firestore = historial
+        self.p._arrancar_api_local()
+        self.addCleanup(self.p._httpd.server_close)
+        self.addCleanup(self.p._httpd.shutdown)
+        base = f"http://127.0.0.1:{self.p._httpd.server_port}/api/historial"
+        url = base + "?casa_id=CASA_03&desde=2027-01-15T08:00:00Z&hasta=2027-01-15T08:05:00Z&limite=12"
+        with urlopen(Request(url, headers={"Origin": "http://localhost:3000"}), timeout=3) as respuesta:
+            self.assertEqual(respuesta.headers["Access-Control-Allow-Origin"], "http://localhost:3000")
+            self.assertEqual(json.load(respuesta)["lecturas"][0]["servidor_ts"], self.p.db.commit_ts.isoformat())
+        self.assertEqual((llamadas[0][0], llamadas[0][-1]), ("CASA_03", 12))
+        for solicitud, esperado in ((Request(url, headers={"Origin": "https://otro.test"}), 403),
+                                     (Request(url, headers={"Host": "otro.test"}), 403), (Request(base), 400)):
+            with self.assertRaises(HTTPError) as error:
+                urlopen(solicitud, timeout=3)
+            self.assertEqual(error.exception.code, esperado)
+            error.exception.close()
+        self.assertEqual(len(llamadas), 1)
 
     def test_duplicado_no_se_guarda(self):
         self.recibir(lectura(seq=1))

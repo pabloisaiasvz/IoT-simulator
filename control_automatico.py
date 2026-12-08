@@ -234,11 +234,11 @@ class ControlAutomatico:
         fin = self.reloj()
         self._decorar(m, modo, deseados, bloqueos, imposibles, fin)
         lectura = {**self._entrada, "medicion": m}
-        if configuracion or acciones or cambio_imposibles:
+        hay_decision = bool(configuracion or acciones or cambio_imposibles)
+        if hay_decision:
             lectura["timestamp"] = datetime.now(timezone.utc).isoformat()
-        if acciones or cambio_imposibles or configuracion:
             evento = {
-                "timestamp": datetime.now(timezone.utc).isoformat(), "origen": "comando" if configuracion else "muestra",
+                "timestamp": lectura["timestamp"], "origen": "comando" if configuracion else "muestra",
                 "modo": modo, "acciones": acciones, "imposibles": imposibles,
                 "solicitud": datos,
                 "antes_w": previo["consumo_w"], "despues_w": m["consumo_w"],
@@ -250,7 +250,7 @@ class ControlAutomatico:
             }
             self._eventos.appendleft(evento)
         self._snapshot = {"lectura": lectura, "eventos": tuple(self._eventos)}
-        if configuracion or acciones or cambio_imposibles:
-            self._encolar_publicacion(lectura, True)
+        if hay_decision:
+            self._encolar_publicacion({**lectura, "decision_cargas": evento}, True)
             log.info("%s decisión de control: %s", self.casa_id, evento)
         return 200, self._snapshot

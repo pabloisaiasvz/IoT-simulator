@@ -33,10 +33,12 @@ import queue
 import random
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 import paho.mqtt.client as mqtt
 
@@ -78,9 +80,11 @@ class Config:
 
         # Canal local de respaldo para el dashboard. Permite seguir mostrando
         # datos en vivo cuando Firestore está sin red o agotó su cuota diaria.
-        self.local_api_host = os.getenv("LOCAL_API_HOST", "127.0.0.1")
         self.local_api_port = int(os.getenv("LOCAL_API_PORT", "8765"))
-        self.local_api_history = int(os.getenv("LOCAL_API_HISTORY", "1000"))
+        self.local_api_history = max(10, int(os.getenv("LOCAL_API_HISTORY", "1000")))
+        self.local_api_origins = set(os.getenv(
+            "LOCAL_API_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000",
+        ).split(","))
 
         self.log_level = os.getenv("LOG_LEVEL", "INFO")
 
@@ -148,26 +152,56 @@ def crear_handler_local(puente):
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            origen = self.headers.get("Origin")
+            if origen in puente.cfg.local_api_origins:
+                self.send_header("Access-Control-Allow-Origin", origen)
+            self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.end_headers()
 
         def do_OPTIONS(self):
-            self._headers(204)
+            self._headers(204 if self._origen_valido() else 403)
+
+        def _origen_valido(self):
+            puerto = self.server.server_port
+            origen = self.headers.get("Origin")
+            return (self.headers.get("Host") in {f"127.0.0.1:{puerto}", f"localhost:{puerto}"}
+                    and (origen is None or origen in puente.cfg.local_api_origins))
 
         def do_GET(self):
-            ruta = urlparse(self.path).path
+            if not self._origen_valido():
+                self._headers(403)
+                return
+            url = urlparse(self.path)
+            ruta = url.path
+            estado = 200
             if ruta == "/health":
                 data = {"ok": True, "servicio": "puente-local"}
             elif ruta == "/api/estado":
                 data = puente.snapshot_local()
+            elif ruta == "/api/historial":
+                if puente.db is None:
+                    estado, data = 503, {"error": "El historial de Firestore está desactivado."}
+                else:
+                    try:
+                        params = parse_qs(url.query)
+                        casa = params["casa_id"][0]
+                        desde, hasta = (datetime.fromisoformat(params[k][0]) for k in ("desde", "hasta"))
+                        maximo = int(params["limite"][0])
+                        if (not casa or len(casa) > 80 or desde.utcoffset() is None or hasta.utcoffset() is None
+                                or desde >= hasta or not 1 <= maximo <= 10000):
+                            raise ValueError()
+                    except (KeyError, ValueError):
+                        estado, data = 400, {"error": "Vivienda, rango o límite de historial inválido."}
+                    else:
+                        data = puente.historial_firestore(casa, desde, hasta, maximo)
             else:
                 self._headers(404)
                 self.wfile.write(b'{"ok":false,"error":"ruta no encontrada"}')
                 return
-            cuerpo = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            self._headers(200)
+            cuerpo = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=serializar_firestore).encode("utf-8")
+            self._headers(estado)
             self.wfile.write(cuerpo)
 
         def log_message(self, formato, *args):
@@ -175,6 +209,12 @@ def crear_handler_local(puente):
             return
 
     return Handler
+
+
+def serializar_firestore(valor):
+    if isinstance(valor, datetime):
+        return valor.isoformat()
+    raise TypeError(f"Tipo no serializable: {type(valor).__name__}")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -217,6 +257,8 @@ class MonitorDispositivos:
         """Siembra el estado con lo guardado en dispositivos/{id} al arrancar,
         para que el watchdog detecte también los que nunca vuelven a reportar."""
         with self._lock:
+            if casa_id in self._dev:
+                return
             d = self._dev.setdefault(casa_id, self._nuevo(casa_id))
             d["nombre"] = doc.get("nombre")
             d["intervalo_s"] = doc.get("intervalo_s")
@@ -333,15 +375,16 @@ class EscritorFirestore(threading.Thread):
         self.escritos = 0
         self.descartados = 0
         self.errores = 0
+        self.disponible = None
         self._tiempos_ms = deque(maxlen=50)
         self._ultimo_aviso_llena = 0.0
 
     # ── API ────────────────────────────────────────────────
-    def agregar(self, coleccion, data):
-        self._encolar(("add", coleccion, data, False))
+    def agregar(self, coleccion, data, confirmado=None):
+        self._encolar(("add", coleccion, data, False, confirmado))
 
     def guardar(self, ruta, data, merge=True):
-        self._encolar(("set", ruta, data, merge))
+        self._encolar(("set", ruta, data, merge, None))
 
     def pendientes(self):
         return self._cola.qsize()
@@ -378,29 +421,32 @@ class EscritorFirestore(threading.Thread):
                 break
         return lote
 
-    def _commit(self, lote):
+    def _batch(self, lote):
         batch = self.db.batch()
-        for tipo, destino, data, merge in lote:
+        for tipo, destino, data, merge, _ in lote:
             if tipo == "add":
                 batch.set(self.db.collection(destino).document(), data)
             else:
                 batch.set(self.db.document(destino), data, merge=merge)
-        batch.commit()
+        return batch
 
     def escribir_lote(self, lote):
         """Escribe un lote con reintentos. Devuelve True si se guardó."""
+        batch = self._batch(lote)
         espera = 1
         for intento in range(1, self.MAX_INTENTOS + 1):
             t0 = time.perf_counter()
             try:
-                self._commit(lote)
+                resultados = batch.commit(timeout=8, retry=None)
                 with self._lock:
                     self._tiempos_ms.append((time.perf_counter() - t0) * 1000)
                     self.escritos += len(lote)
-                return True
+                    self.disponible = True
+                break
             except Exception as e:
                 with self._lock:
                     self.errores += 1
+                    self.disponible = False
                 if intento == self.MAX_INTENTOS or self._parar.is_set():
                     log.error(f"Firestore: lote de {len(lote)} descartado tras {intento} intentos: {e}")
                     with self._lock:
@@ -409,7 +455,10 @@ class EscritorFirestore(threading.Thread):
                 log.warning(f"Firestore falló (intento {intento}): {e}. Reintento en {espera}s")
                 self._parar.wait(espera)
                 espera = min(espera * 2, self.MAX_BACKOFF_S)
-        return False
+        for (_, _, _, _, confirmado), resultado in zip(lote, resultados or ()):
+            if confirmado is not None:
+                confirmado(resultado.update_time)
+        return True
 
     def run(self):
         while not (self._parar.is_set() and self._cola.empty()):
@@ -423,11 +472,12 @@ class EscritorNulo:
     escritos = 0
     descartados = 0
     errores = 0
+    disponible = None
 
     def start(self):
         return None
 
-    def agregar(self, coleccion, data):
+    def agregar(self, coleccion, data, confirmado=None):
         return None
 
     def guardar(self, ruta, data, merge=True):
@@ -502,7 +552,8 @@ class Puente:
         self._registro_pendientes = {}         # casa_id → lecturas sin contabilizar en el registro
 
         self._local_lock = threading.Lock()
-        self._local_telemetria = deque(maxlen=max(10, getattr(cfg, "local_api_history", 1000)))
+        self._local_telemetria = OrderedDict()
+        self._registro_local = {}
         self._local_alertas = deque(maxlen=200)
         self._local_simulador = None
         self._httpd = None
@@ -620,15 +671,32 @@ class Puente:
         # Firestore, de modo que una cuota agotada no interrumpe la vista en vivo.
         local_doc = {
             **payload,
-            "id": f"local-{casa_id}-{seq}-{int(recibido_ms)}",
+            "id": uuid4().hex,
             "recibido_ts": recibido_iso,
             "latencia_ms": latencias,
         }
         if info["perdidos"]:
             local_doc["perdidos_previos"] = info["perdidos"]
+        id_lectura = local_doc["id"]
         with self._local_lock:
-            self._local_telemetria.appendleft(local_doc)
-        self.escritor.agregar("telemetria", doc)
+            self._local_telemetria[id_lectura] = local_doc
+            if len(self._local_telemetria) > self.cfg.local_api_history:
+                self._local_telemetria.popitem(last=False)
+
+        def confirmar(escrito):
+            if escrito is not None:
+                with self._local_lock:
+                    if id_lectura in self._local_telemetria:
+                        self._local_telemetria[id_lectura] = {**local_doc, "servidor_ts": escrito.isoformat()}
+
+        self.escritor.agregar("telemetria", {**doc, "id": id_lectura}, confirmar)
+        decision = payload.get("decision_cargas")
+        if isinstance(decision, dict) and isinstance(decision.get("timestamp"), str):
+            self.escritor.agregar("eventos", {
+                "casa_id": casa_id, "nombre": payload.get("nombre"), "tipo": "CONTROL_CARGAS",
+                "severidad": "INFO", "timestamp": decision["timestamp"], "decision": decision,
+                "servidor_ts": self.fs.SERVER_TIMESTAMP,
+            })
 
         if info["volvio_online"]:
             dur = info["duracion_offline_s"]
@@ -650,32 +718,28 @@ class Puente:
     def _actualizar_registro(self, casa_id, payload, recibido_ms, latencias, info):
         """dispositivos/{casa_id}: se escribe como mucho cada REGISTRO_THROTTLE_S
         (salvo alta nueva o vuelta a online) para no gastar cuota de Firestore."""
+        registro = {
+            "casa_id": casa_id, "nombre": payload.get("nombre"), "estado": "online", "offline_desde": None,
+            "ultimo_ts": payload.get("timestamp"), "ultimo_recibido_ts": ms_to_iso(recibido_ms),
+            "ultima_medicion": payload.get("medicion"), "fuente": payload.get("fuente"),
+            "version": payload.get("version"), "puerto": payload.get("puerto"),
+            "evento_red": payload.get("evento_red"), "intervalo_s": payload.get("intervalo_s"),
+            "seq": payload.get("seq"), "latencia_ms": latencias,
+            "mensajes_perdidos": (self.monitor.estado(casa_id) or {}).get("perdidos", 0),
+        }
+        with self._local_lock:
+            self._registro_local[casa_id] = registro
         with self._lock:
             self._registro_pendientes[casa_id] = self._registro_pendientes.get(casa_id, 0) + 1
             ultimo = self._registro_ultimo.get(casa_id, 0)
-            urgente = info["nuevo"] or info["volvio_online"] or info["perdidos"]
+            urgente = info["nuevo"] or info["volvio_online"] or info["perdidos"] or payload.get("decision_cargas")
             if not urgente and (recibido_ms / 1000 - ultimo) < self.cfg.registro_throttle_s:
                 return
             pendientes = self._registro_pendientes.pop(casa_id, 0)
             self._registro_ultimo[casa_id] = recibido_ms / 1000
 
-        estado = self.monitor.estado(casa_id) or {}
         data = {
-            "casa_id": casa_id,
-            "nombre": payload.get("nombre"),
-            "estado": "online",
-            "offline_desde": None,
-            "ultimo_ts": payload.get("timestamp"),
-            "ultimo_recibido_ts": ms_to_iso(recibido_ms),
-            "ultima_medicion": payload.get("medicion"),
-            "fuente": payload.get("fuente"),
-            "version": payload.get("version"),
-            "puerto": payload.get("puerto"),
-            "evento_red": payload.get("evento_red"),
-            "intervalo_s": payload.get("intervalo_s"),
-            "seq": payload.get("seq"),
-            "latencia_ms": latencias,
-            "mensajes_perdidos": estado.get("perdidos", 0),
+            **registro,
             "lecturas": self.fs.Increment(pendientes),
             "actualizado": self.fs.SERVER_TIMESTAMP,
         }
@@ -765,9 +829,13 @@ class Puente:
                 f"[{caido['casa_id']}] ✗ OFFLINE: {caido['silencio_s']:.0f}s sin datos "
                 f"(umbral {caido['umbral_s']:.0f}s)"
             )
+            estado = {"estado": "offline", "offline_desde": ultimo_iso}
+            with self._local_lock:
+                previo = self._registro_local.get(caido["casa_id"])
+                if previo is not None and previo.get("ultimo_recibido_ts") == ultimo_iso:
+                    self._registro_local[caido["casa_id"]] = {**previo, **estado}
             self.escritor.guardar(f"dispositivos/{caido['casa_id']}", {
-                "estado": "offline",
-                "offline_desde": ultimo_iso,
+                **estado,
                 "actualizado": self.fs.SERVER_TIMESTAMP,
             })
             self.escritor.agregar("eventos", {
@@ -814,6 +882,7 @@ class Puente:
             "descartados": self.escritor.descartados,
             "errores_firestore": self.escritor.errores,
             "firestore_habilitado": getattr(self.cfg, "firestore_habilitado", True),
+            "firestore_disponible": self.escritor.disponible,
             "mensajes": self.contadores.snapshot(),
             "dispositivos": self.monitor.resumen(),
         }
@@ -821,9 +890,10 @@ class Puente:
     def snapshot_local(self):
         """Snapshot JSON del canal local consumido por el dashboard."""
         with self._local_lock:
-            telemetria = list(self._local_telemetria)
+            telemetria = list(reversed(self._local_telemetria.values()))
             alertas = list(self._local_alertas)
             simulador = dict(self._local_simulador) if self._local_simulador else None
+            registro = list(self._registro_local.values())
         puente = self.estado_puente("online" if not self._parar.is_set() else "offline")
         # SERVER_TIMESTAMP es un sentinel de Firestore y no es serializable.
         puente["heartbeat_ts"] = ms_to_iso(self._reloj() * 1000)
@@ -835,10 +905,37 @@ class Puente:
             "alertas": alertas,
             "puente": puente,
             "simulador": simulador,
+            "registro": registro,
         }
 
+    def historial_firestore(self, casa, desde, hasta, maximo):
+        # Los equipos actuales usan UTC +00:00 y algunos documentos anteriores usan Z.
+        # Los límites sin sufijo abarcan ambas formas. La comprobación final usa fechas.
+        desde, hasta = (v.astimezone(timezone.utc) for v in (desde, hasta))
+        datos, errores = {}, {}
+        minimo = desde.replace(tzinfo=None).isoformat(timespec="seconds")
+        max_ts = hasta.replace(tzinfo=None).isoformat(timespec="seconds") + "~"
+        for coleccion, clave, limite in (("telemetria", "lecturas", maximo), ("alertas", "alertas", 300),
+                                          ("eventos", "eventos", 300)):
+            try:
+                consulta = (self.db.collection(coleccion)
+                            .where(filter=self.fs.FieldFilter("casa_id", "==", casa))
+                            .where(filter=self.fs.FieldFilter("timestamp", ">=", minimo))
+                            .where(filter=self.fs.FieldFilter("timestamp", "<=", max_ts))
+                            .order_by("timestamp", direction="DESCENDING").limit(limite))
+                datos[clave] = []
+                for snap in consulta.stream(timeout=8, retry=None):
+                    doc = snap.to_dict()
+                    instante = parse_iso_ms(doc.get("timestamp"))
+                    if instante is not None and desde.timestamp() * 1000 <= instante <= hasta.timestamp() * 1000:
+                        datos[clave].append({"id": snap.id, **doc})
+            except Exception as error:
+                log.warning("Historial de %s para %s: %s", coleccion, casa, error)
+                errores[clave] = {"tipo": "otro", "mensaje": f"No se pudo consultar {coleccion} en Firestore."}
+        return {**datos, "errores": errores, "truncado": len(datos.get("lecturas", [])) >= maximo}
+
     def _arrancar_api_local(self):
-        host = getattr(self.cfg, "local_api_host", "127.0.0.1")
+        host = "127.0.0.1"
         port = getattr(self.cfg, "local_api_port", 8765)
         self._httpd = ThreadingHTTPServer((host, port), crear_handler_local(self))
         self._http_thread = threading.Thread(
@@ -875,7 +972,10 @@ class Puente:
         try:
             n = 0
             for snap in self.db.collection("dispositivos").stream():
-                self.monitor.cargar_registro(snap.id, snap.to_dict() or {})
+                doc = snap.to_dict() or {}
+                self.monitor.cargar_registro(snap.id, doc)
+                with self._local_lock:
+                    self._registro_local.setdefault(snap.id, {"id": snap.id, **doc})
                 n += 1
             log.info(f"Registro cargado: {n} dispositivo(s) conocidos")
         except Exception as e:
@@ -927,11 +1027,16 @@ def main():
     cfg = Config()
     setup_logging(cfg.log_level)
 
-    import firebase_admin
-    from firebase_admin import credentials, firestore
+    if cfg.firestore_habilitado:
+        import firebase_admin
+        from firebase_admin import credentials, firestore
 
-    firebase_admin.initialize_app(credentials.Certificate(cfg.firebase_key))
-    db = firestore.client()
+        firebase_admin.initialize_app(credentials.Certificate(cfg.firebase_key))
+        db = firestore.client()
+    else:
+        db = None
+        # En modo local el escritor descarta los marcadores de persistencia.
+        firestore = SimpleNamespace(SERVER_TIMESTAMP=None, Increment=lambda _: None)
 
     puente = Puente(cfg, db, firestore)
     puente.arrancar()

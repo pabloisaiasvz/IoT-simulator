@@ -1,6 +1,6 @@
 # Control automático de CASA_03 a CASA_10
 
-Cada vivienda simulada en Python empieza en modo manual si todavía no tiene un modo guardado. Para activarlo, seleccioná la vivienda y abrí **Electrodomésticos → Modo de control → Automático**. SQLite guarda el modo, el límite y los estados deseados y aplicados por vivienda. Cada controlador conserva sus últimas 30 decisiones durante la sesión y las registra en el log del simulador con el nivel INFO. Las viviendas de Proteus (CASA_01 y CASA_02) quedan fuera del control de cargas.
+Cada vivienda simulada en Python empieza en modo manual si todavía no tiene un modo guardado. Para activarlo, seleccioná la vivienda y abrí **Electrodomésticos → Modo de control → Automático**. SQLite guarda el modo, el límite y los estados deseados y aplicados por vivienda. Cada controlador conserva sus últimas 30 decisiones durante la sesión y las registra en el log del simulador con el nivel INFO. Con Firestore habilitado, el puente también guarda las decisiones publicadas por MQTT en el historial de la vivienda. Las viviendas de Proteus (CASA_01 y CASA_02) quedan fuera del control de cargas.
 
 | Vivienda | Cargas elegibles en orden de desconexión | Carga crítica |
 |---|---|---|
